@@ -920,7 +920,7 @@ final class GPUIMirror {
         include(cover.union(shaded))
         guard cover.union(shaded).intersects(node.space.clip) else {
             statistics.skipped += 1
-            markClean(sublayers)
+            markClean(node.state)
             return
         }
         var inner = node
@@ -953,10 +953,10 @@ final class GPUIMirror {
         }
     }
 
-    private func markClean(_ states: [GPUILayerState]) {
-        for state in states {
+    private func markClean(_ parent: GPUILayerState) {
+        for state in parent.children where state.parent === parent {
             state.isDirty = false
-            markClean(state.children)
+            markClean(state)
         }
     }
 

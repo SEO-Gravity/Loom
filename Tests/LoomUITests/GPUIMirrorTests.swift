@@ -163,6 +163,27 @@ final class GPUIMirrorTests: XCTestCase {
         XCTAssertTrue(sink.quads.contains { $0.fill == green })
     }
 
+    func testOffscreenShadowAfterSwappingAParentAndItsChild() {
+        let target = box(0, 0, 80, 60)
+        let source = box(0, 0, 80, 60)
+        let tile = box(0, 0, 20, 20, green, in: source)
+        tile.masksToBounds = true
+        let shadow = box(0, 0, 40, 40, in: tile)
+        record()
+        XCTAssertEqual(sink.quads.map(\.fill), [green])
+
+        target.addSublayer(shadow)
+        shadow.addSublayer(tile)
+        shadow.frame.origin.x = -300
+        shadow.shadowOpacity = 0.5
+        record()
+        XCTAssertTrue(sink.items.isEmpty)
+
+        shadow.frame.origin.x = 0
+        record()
+        XCTAssertEqual(sink.quads.map(\.fill), [green])
+    }
+
     func testContentsOverflowingAnOffscreenLayerAreDrawn() throws {
         let layer = box(-50, 0, 40, 40)
         layer.contents = try image(80, 40)
