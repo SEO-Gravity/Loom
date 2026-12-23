@@ -83,6 +83,7 @@ final class GPUIMirrorResources {
         let entry: Entry
         let resource: GPUIResource
         let image: CGImage
+        let filled: NSData?
         private var upload: GPUIImageUpload?
         private let lock = NSLock()
         private var isClaimed = false
@@ -92,6 +93,7 @@ final class GPUIMirrorResources {
             self.entry = entry
             resource = entry.resource
             self.image = image
+            filled = GPUIDisplayImages.filledPixels(image) as NSData?
         }
 
         private func claim() -> Bool {
@@ -103,12 +105,15 @@ final class GPUIMirrorResources {
         }
 
         func run() {
-            guard claim() else { return }
+            guard filled == nil, claim() else { return }
             upload = GPUIMirrorResources.convert(image, resource: resource)
             batch?.finished(self)
         }
 
         func finish() -> GPUIImageUpload? {
+            if let filled {
+                return GPUIImageUpload(resource: resource, width: image.width, height: image.height, bytesPerRow: image.bytesPerRow, bgra: filled)
+            }
             run()
             batch?.wait(for: self)
             return upload
@@ -124,6 +129,7 @@ final class GPUIMirrorResources {
         var isFull: Bool { weight >= GPUIMirrorResources.batchPixels }
 
         func add(_ job: Conversion) {
+            guard job.filled == nil else { return }
             jobs.append(job)
             weight += job.image.width * job.image.height + GPUIMirrorResources.imagePixels
         }
@@ -483,7 +489,7 @@ final class GPUIMirrorResources {
 
     private static func stored(_ image: CGImage) -> NSData? {
         guard image.bitsPerComponent == 8, image.bitsPerPixel == 32,
-              image.bitmapInfo.rawValue == LoomBitmap.bgra || GPUIDisplayImages.isFilled(image),
+              image.bitmapInfo.rawValue == LoomBitmap.bgra,
               image.decode == nil, !image.isMask, image.colorSpace == sRGB,
               max(image.width, image.height) <= maximumSide, image.width * image.height <= maximumPixels,
               let data = image.dataProvider?.data as NSData?, data.length == image.bytesPerRow * image.height else { return nil }

@@ -228,7 +228,7 @@ final class GPUIDisplayImages {
 
     static let shared = GPUIDisplayImages()
     private static let opaque = CGImageAlphaInfo.noneSkipFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
-    private static let filled = NSHashTable<CGImage>(options: [.weakMemory, .objectPointerPersonality])
+    private static let filled = NSMapTable<CGImage, NSData>(keyOptions: [.weakMemory, .objectPointerPersonality], valueOptions: .weakMemory)
     private static let filledLock = NSLock()
     private let lock = NSLock()
     private var images: [Key: [Candidate]] = [:]
@@ -257,8 +257,8 @@ final class GPUIDisplayImages {
             if other === image { return image }
             guard image.bitmapInfo == other.bitmapInfo, image.bytesPerRow == other.bytesPerRow,
                   image.shouldInterpolate == other.shouldInterpolate, image.renderingIntent == other.renderingIntent,
-                  let pixels = image.dataProvider?.data, CFDataGetLength(pixels) == image.bytesPerRow * image.height,
-                  let previous = other.dataProvider?.data, CFEqual(pixels, previous) else { continue }
+                  let pixels = Self.pixels(image), CFDataGetLength(pixels) == image.bytesPerRow * image.height,
+                  let previous = Self.pixels(other), CFEqual(pixels, previous) else { continue }
             return other
         }
         return nil
@@ -273,15 +273,19 @@ final class GPUIDisplayImages {
         return image
     }
 
-    static func isFilled(_ image: CGImage) -> Bool {
-        guard image.bitmapInfo.rawValue == opaque else { return false }
+    private static func pixels(_ image: CGImage) -> CFData? {
+        filledPixels(image) ?? image.dataProvider?.data
+    }
+
+    static func filledPixels(_ image: CGImage) -> CFData? {
+        guard image.bitmapInfo.rawValue == opaque else { return nil }
         filledLock.lock()
         defer { filledLock.unlock() }
-        return filled.contains(image)
+        return filled.object(forKey: image) as CFData?
     }
 
     private static func filling(_ image: CGImage) -> CGImage {
-        guard image.bitmapInfo.rawValue == opaque, !isFilled(image) else { return image }
+        guard image.bitmapInfo.rawValue == opaque, filledPixels(image) == nil else { return image }
         let width = image.width, height = image.height, row = image.bytesPerRow
         guard let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: row,
                                       space: LoomRasterSpace.sRGB, bitmapInfo: LoomBitmap.bgra) else { return image }
@@ -294,7 +298,7 @@ final class GPUIDisplayImages {
                                  space: LoomRasterSpace.sRGB, bitmapInfo: image.bitmapInfo, provider: provider, decode: nil,
                                  shouldInterpolate: image.shouldInterpolate, intent: image.renderingIntent) else { return image }
         filledLock.lock()
-        filled.add(made)
+        filled.setObject(pixels as NSData, forKey: made)
         filledLock.unlock()
         return made
     }

@@ -820,6 +820,33 @@ final class GPUIMirrorTests: XCTestCase {
         XCTAssertTrue(stride(from: 3, to: stored.rows.count, by: 4).allSatisfy { stored.rows[$0] == 255 })
     }
 
+    func testMirrorsShareFilledPixelsOnlyWhileInUse() throws {
+        func upload(_ photo: CGImage, prepare: Bool) throws -> NSData {
+            let resources = GPUIMirrorResources()
+            let sink = GPUIRecordingSink()
+            resources.beginFrame()
+            let prepared = prepare ? try XCTUnwrap(resources.prepare(photo)) : nil
+            let pictures = try [image(4, 4), photo, image(8, 8)]
+            let order = try pictures.map { try XCTUnwrap(resources.picture($0, from: "test")?.resource) }
+            if let prepared { XCTAssertEqual(order[1], prepared) }
+            resources.register(in: sink)
+            XCTAssertEqual(sink.uploads.map(\.resource), order)
+            return try XCTUnwrap(sink.uploads.first { $0.resource == order[1] }?.bgra)
+        }
+        let images = GPUIDisplayImages()
+        weak var released: NSData?
+        try autoreleasepool {
+            let format = CGImageAlphaInfo.noneSkipFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+            let context = try XCTUnwrap(CGContext(data: nil, width: 100, height: 64, bitsPerComponent: 8, bytesPerRow: 448,
+                                                  space: LoomRasterSpace.sRGB, bitmapInfo: format))
+            let image = images.matching(try XCTUnwrap(context.makeImage()))
+            let first = try upload(image, prepare: false)
+            XCTAssertTrue(try upload(image, prepare: true) === first)
+            released = first
+        }
+        XCTAssertNil(released)
+    }
+
     func testDisplayImageLookupDoesNotRetainImages() throws {
         let images = GPUIDisplayImages()
         weak var released: CGImage?
