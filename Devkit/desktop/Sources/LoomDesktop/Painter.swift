@@ -115,9 +115,21 @@ final class Painter {
     weak var carriedRow: Element?
     var field: Field?
     var selection: TextSelection?
+    var textDrag: TextDrag?
     var selectionInk: ((Element) -> Ink?)?
     var reorder: Reorder?
     private var liftedCanvas: Canvas?
+    var holdsRaised = false
+    private var held: [Held] = []
+    private var heldClips: [Held.Clip] = []
+
+    private struct Held {
+        typealias Clip = (canvas: Canvas, bounds: CGRect, radii: Radii)
+        let element: Element
+        let canvas: Canvas
+        let visible: Area
+        let clips: [Clip]
+    }
     private var hidesDividers = false
     private var isCalm = false
     private var skipsContainers = false
@@ -180,6 +192,7 @@ final class Painter {
     var voiceBlobs: UInt64 = 0
     var reducesMotion = false
     var isFixture = false
+    var hostsContent: ((Element) -> Bool)?
     var trusted = true
     var replicaLimit = LoomReplicas.limit(.app)
     var silhouetteLimit: CGFloat = 64
@@ -268,7 +281,7 @@ final class Painter {
         cubes.begin(at: time)
         animations.reordered = reorder.flatMap { $0.drag.isActive ? $0.container : nil }
         turn &+= 1
-        isCalm = tilts.isEmpty && cubes.isEmpty && swipes.isEmpty && presses.isEmpty && pressed == nil && fades.isEmpty && reorder == nil && tabs?.isEmpty != false && rowPins?.isFollowing != true && poses.isEmpty && rowMoves.isEmpty
+        isCalm = tilts.isEmpty && cubes.isEmpty && swipes.isEmpty && presses.isEmpty && pressed == nil && fades.isEmpty && reorder == nil && textDrag?.isActive != true && tabs?.isEmpty != false && rowPins?.isFollowing != true && poses.isEmpty && rowMoves.isEmpty
         transitions.begin(root, size: size, scale: scale, at: time, rests: isFixture, order: ordered)
         prepareExternalGlassPresses(in: root)
         replays = reusesRows && isCalm && swells.isEmpty && externalGlassPresses.isEmpty && ripples.isEmpty && shakes.isEmpty && bodies == nil && flights == nil
@@ -288,6 +301,7 @@ final class Painter {
         beginGlass()
         let look = look(root)
         liftedCanvas = nil
+        (held, heldClips) = ([], [])
         if !look.hidden { draw(root, look, canvas, canvas.t.area(bounds)) }
         if let reorder, let liftedCanvas { lift(reorder, liftedCanvas) }
         if !effectClocks.isEmpty { effectClocks = effectClocks.filter { $0.value.isNeeded } }
@@ -297,7 +311,7 @@ final class Painter {
         }
         if !wallpapers.isEmpty { wallpapers = wallpapers.filter { $0.value.turn >= oldest } }
         if !restless.isEmpty { restless = restless.filter { $0.value >= oldest } }
-        portableFills.finish(turn: oldest)
+        if portableFills.finish(turn: oldest) { again(1.0 / 60) }
         if let ring = focusRing?() {
             canvas.fill(ring.frame, Radii(ring.radius).clamped(ring.frame.size), nil, border: 2, borderInk: palette.ink(.token("accent"), "accent").faded(0.6))
         }
@@ -307,9 +321,38 @@ final class Painter {
         flightsPaint?(canvas)
         if !holdsMenus { paintMenus(on: canvas) }
         hostMenu?.paint(with: self, over: root, on: canvas)
-        glass.end(keepingLast: flights != nil)
-        if flights == nil { animations.end() }
+        glass.end(keepingLast: flights != nil || !held.isEmpty)
+        if flights == nil, held.isEmpty { animations.end() }
         return wake
+    }
+
+    func paintRaised(in rect: CGRect, _ radii: Radii, on canvas: Canvas) {
+        let outer = (wake, paced, holdsRaised, replays, isGuarded)
+        (wake, paced, holdsRaised, replays) = (nil, nil, false, false)
+        defer {
+            if !isBetweenFrames {
+                if let wake { loom_host_wake(wake) }
+                if let paced { loom_host_pace(paced) }
+            }
+            (wake, paced, holdsRaised, replays, isGuarded) = outer
+        }
+        func draw(_ part: Held, through clips: ArraySlice<Held.Clip>) {
+            guard let clip = clips.first else { return self.draw(part.element, look(part.element), part.canvas, part.visible, raised: true) }
+            clip.canvas.clipping(clip.bounds, clip.radii) { _ in draw(part, through: clips.dropFirst()) }
+        }
+        canvas.clipping(rect, radii) { _ in
+            for part in held {
+                isGuarded = sequence(first: part.element, next: \.parent).contains { $0.style.preventsCapture }
+                draw(part, through: part.clips[...])
+            }
+        }
+        finishRaised()
+    }
+
+    func finishRaised() {
+        guard !held.isEmpty else { return }
+        held = []
+        if flights == nil, !isBetweenFrames { animations.end() }
     }
 
     func takeFireTimerEvents() -> [(Element, Int32, FireTimerEvent)] {
@@ -326,11 +369,11 @@ final class Painter {
         draw(e, look(e), canvas, visible, raised: true)
     }
 
-    func betweenFrames(embed inner: ((String, Element, Canvas, CGRect, Radii) -> Bool)?, _ draw: () -> Void) {
-        let kept = (wake, paced, showsGuarded, strips, flights, embed, replays, skipsContainers, isBetweenFrames)
-        (flights, embed, replays, skipsContainers, isBetweenFrames) = (nil, inner, false, false, true)
+    func betweenFrames(holdingRaised: Bool = false, embed inner: ((String, Element, Canvas, CGRect, Radii) -> Bool)?, _ draw: () -> Void) {
+        let kept = (wake, paced, showsGuarded, strips, flights, embed, replays, skipsContainers, isBetweenFrames, holdsRaised)
+        (flights, embed, replays, skipsContainers, isBetweenFrames, holdsRaised) = (nil, inner, false, false, true, holdingRaised)
         draw()
-        (wake, paced, showsGuarded, strips, flights, embed, replays, skipsContainers, isBetweenFrames) = kept
+        (wake, paced, showsGuarded, strips, flights, embed, replays, skipsContainers, isBetweenFrames, holdsRaised) = kept
     }
 
     func look(_ e: Element) -> Look {
@@ -415,7 +458,7 @@ final class Painter {
     }
 
     private func stablePanelPose(_ e: Element, in rect: CGRect, anchor: CGPoint) -> Affine? {
-        #if os(Linux) || os(Windows)
+        #if !os(Android)
         guard let panels = bodies as? ScenePanels, e.style.panel3d != .null else { return nil }
         let point = CGPoint(x: anchor.x + swipes.offset(e), y: anchor.y)
         if let placed = panels.placement(of: e, stableAnchor: point) { return placed.pose(Turn(e), rect) }
@@ -642,6 +685,11 @@ final class Painter {
 
     private func drawAfresh(_ e: Element, _ look: Look, _ canvas: Canvas, _ visible: Area, raised: Bool = false) {
         if look.holdsBody, isUnseen(e) { return }
+        if holdsRaised, !raised, e.style.aboveNatives, !drawsGone {
+            spoil()
+            held.append(Held(element: e, canvas: canvas, visible: visible, clips: heldClips))
+            return
+        }
         if let flights, flights.holdsBack(e) { return }
         if !concealed.isEmpty, concealed.contains(where: { $0.element === e }) { return }
         if !rowMoves.isEmpty, carried(e, canvas, { drawAfresh(e, look, $0, visible, raised: raised) }) { return }
@@ -928,6 +976,8 @@ final class Painter {
             }
             if look.clips || scrolls {
                 let area = c.t.area(bounds)
+                if holdsRaised, look.clips { heldClips.append((c, bounds, radii)) }
+                defer { if holdsRaised, look.clips { heldClips.removeLast() } }
                 func descend(_ clipped: Canvas, _ area: Area, source: Bool = false) {
                     var inner = clipped
                     let outer = animations.scrolled
@@ -1876,7 +1926,7 @@ final class Painter {
     }
 
     func hosted(_ name: String, _ c: Canvas, _ rect: CGRect, _ radii: Radii, mode: String, tint: Ink?, first: FirstPicture.Request? = nil) -> Bool {
-        let asked = restingSize ?? rect.size, flying = flights?.picture(named: name)
+        let asked = restingSize ?? rect.size, flying = flights?.picture(named: name) ?? swipes.picture(named: name).map { HostPicture(id: $0) }
         let picture = flying ?? images.host?(name, asked), held = flying == nil ? first?.picture(picture, turn: turn) : nil
         guard let shown = held ?? picture else {
             let pending = images.hostHandles(name)
@@ -1896,7 +1946,7 @@ final class Painter {
         draw(resolved, c, rect, radii, mode: mode, current: palette.ink(.token("text"), "text"), tint: tint)
     }
 
-    private func mediaPicture(_ name: String, _ c: Canvas, _ rect: CGRect, _ radii: Radii, mode: String, tint: Ink?, useRegistry: Bool = false) -> (name: String, id: UInt32, registered: (image: LoomLottieImage, revision: Int)?)? {
+    private func mediaPicture(_ name: String, _ c: Canvas, _ rect: CGRect, _ radii: Radii, mode: String, tint: Ink?, useRegistry: Bool = false, isFilled: Bool = false) -> (name: String, id: UInt32, registered: (image: LoomLottieImage, revision: Int)?)? {
         if art != nil { spoil() }
         if art?(name, c, rect) == true || hosted(name, c, rect, radii, mode: mode, tint: tint) { return nil }
         let source = mediaPlayers.source(name)
@@ -1911,6 +1961,10 @@ final class Painter {
             c.text(block, x: Double(rect.midX) - Double(block.size.width) / 2, y: Double(rect.midY) - Double(block.size.height) / 2, width: Double(block.size.width), align: .start)
             return nil
         }
+        if isFilled {
+            spoil()
+            return nil
+        }
         Log.missing("media", name)
         placeholder(name, c, rect, radii)
         return nil
@@ -1922,7 +1976,7 @@ final class Painter {
         if embed != nil { spoil() }
         if embed?(name, e, c, rect, radii) == true { return }
         let tint = palette.ink(e.style.tint) ?? (mediaPlayers.source(name)?.flags.contains("tint") == true ? palette.ink(e.style.foreground) : nil)
-        guard let resolved = mediaPicture(name, c, rect, radii, mode: mode, tint: tint, useRegistry: true) else {
+        guard let resolved = mediaPicture(name, c, rect, radii, mode: mode, tint: tint, useRegistry: true, isFilled: hostsContent?(e) == true) else {
             return
         }
         spoil()
@@ -2013,7 +2067,8 @@ final class Painter {
 
     private func input(_ e: Element, _ c: Canvas, _ bounds: CGRect) {
         let active = field?.element === e ? field : nil
-        let layout = FieldLayout(e, type, field: active, texts: texts)
+        let drop = textDrag?.target.flatMap { $0.field.element === e ? $0 : nil }
+        let layout = FieldLayout(e, type, field: active ?? (e.kind == .searchField ? nil : drop?.field), texts: texts)
         var c = c
         if let search = layout.search {
             let shift = self.search(e, search, layout.block, c)
@@ -2029,12 +2084,13 @@ final class Painter {
             #if os(Linux) || os(Windows)
             spelling(active, e, layout, inner)
             #endif
+            if let spot = drop?.spot { inner.fill(layout.caret(spot.offset, at: spot), palette.ink(e.style.caretColor, "accent")) }
             guard let active else { return }
             let edit = active.edit, phase = max(0, time - active.since)
             for rect in layout.rects(edit.marked ?? 0..<0) {
                 inner.fill(CGRect(x: rect.minX, y: rect.maxY - 1, width: rect.width, height: 1), palette.ink(foreground(e), "text"))
             }
-            guard edit.selection.isEmpty else { return }
+            guard edit.selection.isEmpty, drop == nil else { return }
             if phase.truncatingRemainder(dividingBy: 1) < 0.5 { inner.fill(layout.caret(edit.caret), palette.ink(e.style.caretColor, "accent")) }
             again(0.5 - phase.truncatingRemainder(dividingBy: 0.5) + 0.01)
         }

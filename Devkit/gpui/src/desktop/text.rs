@@ -1,7 +1,7 @@
 use super::stages;
 use gpui::{
-    App, Bounds, DecorationRun, Font, FontFeatures, FontId, FontStyle, FontWeight, GlyphId, Hsla, LineLayout, Pixels, PlatformTextSystem, Point, ShapedGlyph, ShapedRun, SharedString,
-    SUBPIXEL_VARIANTS_X, TextAlign, TextRun, Window, WindowTextSystem, fill, font, point, px, rgba, size,
+    App, Bounds, DecorationRun, Font, FontFeatures, FontId, FontStyle, FontWeight, GlyphId, Hsla, LineLayout, Pixels, PlatformTextSystem, Point, ShapedGlyph, ShapedGlyphs, ShapedRun, SharedString,
+    SUBPIXEL_VARIANTS_X, TextAlign, TextRun, TextSystem, Window, WindowTextSystem, fill, font, point, px, rgba, size,
 };
 use icu_properties::{CodePointMapData, props::BidiMirroringGlyph};
 use icu_segmenter::{GraphemeClusterSegmenter, LineSegmenter};
@@ -13,7 +13,7 @@ use std::{
     hash::{Hash, Hasher},
     ops::Range,
     rc::Rc,
-    sync::Arc,
+    sync::{Arc, Mutex, PoisonError},
 };
 use unicode_bidi::{BidiClass, BidiDataSource, BidiInfo, HardcodedBidiData, Level, ParagraphBidiInfo, ParagraphInfo, bidi_class};
 
@@ -285,6 +285,8 @@ thread_local! {
     static STATE: RefCell<State> = RefCell::default();
 }
 
+static SHARED: Mutex<Option<Arc<dyn PlatformTextSystem>>> = Mutex::new(None);
+
 pub fn install(system: Rc<WindowTextSystem>) {
     STATE.with_borrow_mut(|s| s.system = Some(system));
 }
@@ -294,7 +296,46 @@ pub fn system() -> Option<Rc<WindowTextSystem>> {
 }
 
 pub fn install_platform(system: Arc<dyn PlatformTextSystem>) {
+    *SHARED.lock().unwrap_or_else(PoisonError::into_inner) = Some(system.clone());
     STATE.with_borrow_mut(|s| s.platform = Some(system));
+}
+
+fn shared() -> Arc<dyn PlatformTextSystem> {
+    let mut shared = SHARED.lock().unwrap_or_else(PoisonError::into_inner);
+    shared
+        .get_or_insert_with(|| {
+            let system = gpui_platform::current_text_system();
+            let fonts = super::window::bundled_fonts();
+            if let Err(e) = if fonts.is_empty() { Ok(()) } else { system.add_fonts(fonts) } {
+                eprintln!("Loom fonts: {e}");
+            }
+            system
+        })
+        .clone()
+}
+
+#[ffi_export]
+pub fn loom_ink_begin() -> bool {
+    if system().is_some() {
+        return false;
+    }
+    let platform = shared();
+    let system = Rc::new(WindowTextSystem::new(Arc::new(TextSystem::new(platform.clone()))));
+    STATE.with_borrow_mut(|s| {
+        s.system = Some(system);
+        s.platform = Some(platform);
+    });
+    true
+}
+
+#[ffi_export]
+pub fn loom_ink_end() {
+    STATE.with_borrow_mut(|s| {
+        s.system = None;
+        s.platform = None;
+    });
+    reset();
+    super::stage::forget_glyphs();
 }
 
 pub fn platform() -> Option<Arc<dyn PlatformTextSystem>> {
@@ -1583,6 +1624,12 @@ impl Block {
 
     #[allow(clippy::too_many_arguments)]
     pub fn paint(&self, line: usize, x: f32, baseline: f32, scale: f32, zooms: bool, opacity: f32, ink: Option<Hsla>, window: &mut Window, cx: &mut App) {
+        let mut letters = Letters::default();
+        self.paint_with(line, x, baseline, scale, zooms, opacity, ink, &mut letters, window, cx);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn paint_with(&self, line: usize, x: f32, baseline: f32, scale: f32, zooms: bool, opacity: f32, ink: Option<Hsla>, letters: &mut Letters, window: &mut Window, cx: &mut App) {
         if !(opacity > 0.) {
             return;
         }
@@ -1613,10 +1660,11 @@ impl Block {
                 }
             });
         }
-        let mut letters = Letters::default();
+        letters.reset();
         for s in segments {
             let Some(layout) = &s.layout else { continue };
             let size = s.styles[0].1.size * scale;
+            let uniform = ink.or_else(|| (s.styles.len() == 1).then_some(s.styles[0].1.color)).map(|color| color.opacity(opacity));
             for run in part.runs(layout) {
                 for glyphs in part.glyphs(run).chunk_by(|a, b| !zooms || a.is_emoji == b.is_emoji) {
                     let emoji = glyphs[0].is_emoji;
@@ -1625,16 +1673,24 @@ impl Block {
                         letters.paint(window, cx);
                         letters.line.font_size = side;
                     }
-                    let placed = glyphs.iter().map(|glyph| {
-                        ShapedGlyph {
+                    let mut out = letters.take_glyphs(glyphs.len());
+                    if let Some(color) = uniform {
+                        let index = letters.color(color);
+                        out.extend(glyphs.iter().map(|glyph| ShapedGlyph {
                             id: glyph.id,
                             position: s.glyph_spot(glyph, x, baseline, scale, side, device),
-                            index: letters.color(ink.unwrap_or_else(|| s.style(glyph.index).color).opacity(opacity)),
+                            index,
                             is_emoji: glyph.is_emoji,
-                        }
-                    });
-                    let glyphs = placed.collect();
-                    letters.line.runs.push(ShapedRun { font_id: run.font_id, glyphs });
+                        }));
+                    } else {
+                        out.extend(glyphs.iter().map(|glyph| ShapedGlyph {
+                            id: glyph.id,
+                            position: s.glyph_spot(glyph, x, baseline, scale, side, device),
+                            index: letters.color(s.style(glyph.index).color.opacity(opacity)),
+                            is_emoji: glyph.is_emoji,
+                        }));
+                    }
+                    letters.line.runs.push(ShapedRun { font_id: run.font_id, glyphs: ShapedGlyphs::from_vec(out) });
                 }
             }
         }
@@ -1642,13 +1698,39 @@ impl Block {
     }
 }
 
+const SPARE_GLYPH_RUNS: usize = 16;
+
 #[derive(Default)]
-struct Letters {
+pub(super) struct Letters {
     line: LineLayout,
     colors: Vec<DecorationRun>,
+    spare_glyphs: Vec<Vec<ShapedGlyph>>,
 }
 
 impl Letters {
+    fn reset(&mut self) {
+        self.line.font_size = Pixels::ZERO;
+        self.recycle_runs();
+        self.colors.clear();
+    }
+
+    fn take_glyphs(&mut self, len: usize) -> Vec<ShapedGlyph> {
+        let mut glyphs = self.spare_glyphs.pop().unwrap_or_default();
+        glyphs.clear();
+        glyphs.reserve(len);
+        glyphs
+    }
+
+    fn recycle_runs(&mut self) {
+        for run in self.line.runs.drain(..) {
+            if self.spare_glyphs.len() < SPARE_GLYPH_RUNS {
+                let mut glyphs = run.glyphs.into_vec();
+                glyphs.clear();
+                self.spare_glyphs.push(glyphs);
+            }
+        }
+    }
+
     fn color(&mut self, color: Hsla) -> usize {
         if self.colors.last().is_none_or(|last| last.color != color) {
             self.colors.push(DecorationRun { len: 1, color, background_color: None, underline: None, strikethrough: None });
@@ -1663,7 +1745,7 @@ impl Letters {
         if let Err(e) = self.line.paint(Point::default(), Pixels::ZERO, TextAlign::Left, None, &self.colors, window, cx) {
             eprintln!("Loom text: {e}");
         }
-        self.line.runs.clear();
+        self.recycle_runs();
         self.colors.clear();
     }
 }
@@ -3298,6 +3380,21 @@ pub mod tests {
                 assert_eq!(line.index(left + (right - left) * 0.75), letter[1], "{text}");
             }
         }
+    }
+
+    #[test]
+    fn a_picture_borrows_fonts_only_where_no_window_gave_them() {
+        std::thread::spawn(|| {
+            assert!(loom_ink_begin());
+            assert!(!loom_ink_begin());
+            assert!(loom_text_shape(c"Ag".into(), c"IBM Plex Sans".into(), 20., 400., 0, 0.) > 0);
+            loom_ink_end();
+            assert!(super::system().is_none() && super::platform().is_none());
+        })
+        .join()
+        .unwrap();
+        install(bundled());
+        assert!(!loom_ink_begin());
     }
 
     #[test]

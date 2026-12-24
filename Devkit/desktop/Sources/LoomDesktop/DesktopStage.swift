@@ -13,6 +13,18 @@ extension Palette {
     }
 }
 
+private extension SwipeIcon {
+    convenience init(_ id: String, _ made: LoomRevealIcon) {
+        let layer = made.layer
+        self.init(id, size: made.size, offset: made.verticalOffset, isFlipped: layer.affineTransform.d < 0, play: { made.setPlaying($0) })
+        let show = { [weak layer, picture] in
+            if let image = layer?.picture, PicturePixels.show(image, as: picture) { loom_host_redraw() }
+        }
+        layer.didChangeContents = show
+        show()
+    }
+}
+
 extension Ink {
     init?(_ color: LoomColor) {
         guard let parts = color.components, parts.count == 4 else { return nil }
@@ -50,6 +62,7 @@ extension Screen: LoomViewSurface {
         keepsTheme = true
         images.wear(request.context.theme)
         images.hostHandles = { [weak self] name in self?.hostingView?.images?.handles(name) == true }
+        painter.hostsContent = { [weak self] element in self?.hostingView?.hostsContent(of: element) == true }
         hostTooltip = { [weak self] point in self?.hostingView?.hostTooltips(at: point) }
         images.hostSize = { [weak self] name in
             guard let view = self?.hostingView else { return nil }
@@ -59,6 +72,7 @@ extension Screen: LoomViewSurface {
     }
 
     var measuresText: Bool { Desktop.drawsFrames }
+    var secretTexts: [String: String] { type.secrets }
 
     func focusInput(_ element: Element) -> Bool { !element.style.disabled && focus(element, selectAll: false) }
 
@@ -122,6 +136,27 @@ extension Screen: LoomViewSurface {
     func closeSwipedRow() {
         painter.swipes.close()
         loom_host_redraw()
+    }
+
+    var swipedRow: LoomSurfaceSwipe? { painter.swipes.open.map { LoomSurfaceSwipe($0.id, isOpen: $0.motion.wantsOpen, isTracked: painter.swipes.tracksRow) } }
+    var onSwipedRowChange: ((String?) -> Void)? {
+        get { painter.swipes.onChange }
+        set { painter.swipes.onChange = newValue }
+    }
+
+    var makeSwipeIcon: LoomRevealIconFactory? {
+        get { swipeIcons }
+        set {
+            swipeIcons = newValue
+            painter.swipes.makeIcon = newValue.map { make in
+                { [weak self] option, side in
+                    guard let self else { return nil }
+                    let ink = painter.palette.ink(option.color, "accent")
+                    guard let made = make(option.id, LoomColor(red: ink.r, green: ink.g, blue: ink.b, alpha: ink.a), side, CGFloat(SimpleLayer.screenScale)) else { return nil }
+                    return SwipeIcon(option.id, made)
+                }
+            }
+        }
     }
 
     var observesLiveScroll: Bool { hostingView?.observesLiveScroll == true }
@@ -315,6 +350,7 @@ final class DesktopStage {
                 if view.picture != "" { Image(view.picture).tint(view.tint).frame(width: view.pictureWidth, height: view.pictureHeight).margin(leading: view.left + view.pictureX, top: view.top + view.pictureY).accessibility(role: "none") }
                 if view.text != "" { Text(view.text).fontSize(view.fontSize).underline().color(view.ink).lineLimit(1).frame(height: view.textHeight).background(view.paper).margin(leading: view.textX, top: view.textY) }
                 if view.hosts { Media(view.id).frame(width: view.width, height: view.height).margin(leading: view.left, top: view.top) }
+                if view.raises { Media(view.id).frame(width: view.width, height: view.height).margin(leading: view.left, top: view.top).hitThrough().accessibility(role: "none") }
             }.frame(width: view.clipWidth, height: view.clipHeight).cornerRadius(view.radius).clip().rotation(view.turn).opacity(view.opacity).margin(leading: view.x, top: view.y)
         }
     }.fillWidth().fillHeight()
@@ -363,6 +399,7 @@ final class DesktopStage {
         let radius: CGFloat
         let opacity: Double
         var turn = 0.0
+        var raises = false
     }
 
     let window: LoomViewWindow
@@ -460,11 +497,13 @@ final class DesktopStage {
         place(placed.compactMap { item in item.pane.map { ($0, item.frame, item.clip) } }, scale: CGFloat(scale))
         hosted = [:]
         order = []
+        screen.raised = [:]
+        let raising = Set(placed.compactMap { item in item.raises ? item.document.map(ObjectIdentifier.init) : nil })
         var drawn: [String: Picture] = [:]
         painted = [:]
         let views = placed.map { item -> Value in
             let id = item.id
-            var hosts = false, pictureFrame = CGRect.zero
+            var hosts = false, raises = false, pictureFrame = CGRect.zero
             if let shown = item.picture {
                 let picture = pictures[id] ?? Picture()
                 picture.show(shown.image)
@@ -475,7 +514,12 @@ final class DesktopStage {
                 painted[id] = picture
                 pictureFrame = CGRect(origin: .zero, size: item.frame.size)
             }
-            if let view = item.document {
+            if item.raises {
+                if let view = item.document, view.paintsDocument, let surface = view.surface as? Screen {
+                    screen.raised[id] = surface
+                    raises = true
+                }
+            } else if let view = item.document {
                 view.updateIfPending()
                 if view.paintsDocument, let surface = view.surface as? Screen {
                     surface.passesThroughNonInteractive = view.passesThroughUnpainted || view.passesThroughNonInteractive
@@ -483,6 +527,7 @@ final class DesktopStage {
                     surface.routesShortcutKeys = view.routesShortcutKeys
                     surface.isAccessibilityHidden = view.isAccessibilityHidden
                     hosted[id] = surface
+                    surface.painter.holdsRaised = raising.contains(ObjectIdentifier(view))
                     order.append(view)
                     hosts = true
                 }
@@ -490,7 +535,7 @@ final class DesktopStage {
             let ink = Ink(item.fill) ?? .clear
             func number(_ value: CGFloat) -> Value { .double(Double(value)) }
             let fields: [String: Value] = [
-                "id": .string(id), "hosts": .bool(hosts), "fill": .string(ink.a > 0 ? ink.text : ""), "opacity": .double(item.opacity), "turn": .double(item.turn), "radius": number(item.radius),
+                "id": .string(id), "hosts": .bool(hosts), "raises": .bool(raises), "fill": .string(ink.a > 0 ? ink.text : ""), "opacity": .double(item.opacity), "turn": .double(item.turn), "radius": number(item.radius),
                 "x": number(item.clip.minX), "y": number(item.clip.minY), "clipWidth": number(item.clip.width), "clipHeight": number(item.clip.height),
                 "picture": .string(drawn[id] == nil && painted[id] == nil ? "" : id), "tint": item.picture?.tint.flatMap(Ink.init).map { .string($0.text) } ?? .null,
                 "pictureX": number(pictureFrame.minX), "pictureY": number(pictureFrame.minY), "pictureWidth": number(pictureFrame.width), "pictureHeight": number(pictureFrame.height),
@@ -547,6 +592,9 @@ final class DesktopStage {
                 raisedDocument = Placed(id: Self.id(view), fill: .clear, document: raised, frame: frame, clip: own, radius: radius, opacity: opacity)
             } else {
                 placed.append(Placed(id: Self.id(view), fill: view.shownColor, document: view as? LoomView, pane: view as? PlacedPane, frame: frame, clip: own, radius: radius, opacity: opacity))
+                if let document = view as? LoomView, view.paintedSubviews.contains(where: { !$0.isHidden }) {
+                    raisedDocument = Placed(id: Self.id(view) + ".raised", fill: .clear, document: document, frame: frame, clip: own, radius: radius, opacity: opacity, raises: true)
+                }
             }
         }
         let inner = view.masksToBounds ? own : clip

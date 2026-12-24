@@ -294,23 +294,31 @@ public enum LoomStandardLibrary {
 
     private static let groupedIntegers = LocaleIntegerText(grouping)
 
-    static let grouping: NumberFormatter = {
+    static let grouping = groupingFormatter(locale: LoomEnvironmentDefaults.numberLocale)
+
+    static func groupingFormatter(locale: Locale) -> NumberFormatter {
         let f = NumberFormatter()
-        f.locale = LoomEnvironmentDefaults.locale
+        f.locale = locale
         f.numberStyle = .decimal
-        LoomLocaleFormatters.applyGrouping(to: f, locale: LoomEnvironmentDefaults.locale)
+        LoomLocaleFormatters.applyGrouping(to: f, locale: locale)
         return f
-    }()
+    }
 
     static let dateTimeFormatter = clockFormatter(includeDate: true)
     static let timeFormatter = clockFormatter(includeDate: false)
 
-    static func clockFormatter(includeDate: Bool, environment: [String: String] = ProcessInfo.processInfo.environment) -> DateFormatter {
+    #if canImport(ObjectiveC)
+    static let clockLocale = Locale.autoupdatingCurrent
+    #else
+    static let clockLocale = SystemLocale.dates
+    #endif
+
+    static func clockFormatter(includeDate: Bool, environment: [String: String] = ProcessInfo.processInfo.environment, locale: Locale? = nil) -> DateFormatter {
         let f = DateFormatter()
         if let locale = environment["LOOM_CLOCK_LOCALE"], !locale.isEmpty {
             f.locale = Locale(identifier: locale)
         } else {
-            f.locale = .autoupdatingCurrent
+            f.locale = locale ?? clockLocale
         }
         f.timeZone = .autoupdatingCurrent
         f.doesRelativeDateFormatting = includeDate
@@ -479,6 +487,13 @@ public enum LoomStandardLibrary {
 
     private static func localDayStart(year: Int, month: Int, day: Int) -> Int? {
         guard (1...9999).contains(year), (1...12).contains(month), (1...31).contains(day) else { return nil }
+        if year > 1582 {
+            guard let days = LoomDate.gregorianDays(year: year, month: month, day: day) else { return nil }
+            let midnight = days * 86400
+            let zone = TimeZone.current
+            let offset = zone.secondsFromGMT(for: Date(timeIntervalSince1970: Double(midnight - 86400)))
+            if offset == zone.secondsFromGMT(for: Date(timeIntervalSince1970: Double(midnight + 86400))) { return midnight - offset }
+        }
         formatLock.lock()
         defer { formatLock.unlock() }
         let tz = TimeZone.current

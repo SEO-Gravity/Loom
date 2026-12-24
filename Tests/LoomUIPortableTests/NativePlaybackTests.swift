@@ -106,13 +106,18 @@ final class NativePlaybackTests: XCTestCase {
         let player = Player(), preview = Preview()
         let view = try view("""
         state status = "idle"
-        Media("clip").frame(width: 40, height: 30).id("clip").onChange { status = newValue }
+        ZStack {
+            Media("clip").fillWidth().fillHeight().id("clip").onChange { status = newValue }
+        }.cornerRadius(7).clip()
         """) { _, _ in player }
         window.root.addSubview(view)
         let clip = try XCTUnwrap(view.element(id: "clip"))
+        let native = try XCTUnwrap(view.nativeView(for: clip))
+        XCTAssertEqual(native.cornerRadius, 7)
         let oldNative = try XCTUnwrap(player.onPlaybackEvent)
         view.hostedLayers = { _ in preview }
         XCTAssertNil(view.nativeView(for: clip))
+        XCTAssertEqual(native.cornerRadius, 0)
         XCTAssertEqual(player.changes, [true, false])
         XCTAssertTrue(preview.isPlayable)
         let oldLayer = try XCTUnwrap(preview.onPlaybackEvent)
@@ -124,6 +129,7 @@ final class NativePlaybackTests: XCTestCase {
         XCTAssertNil(preview.attachedHost)
         XCTAssertFalse(preview.isPlayable)
         XCTAssertTrue(view.nativeView(for: clip) === player.nativeHost)
+        XCTAssertEqual(native.cornerRadius, 7)
         XCTAssertEqual(player.changes, [true, false, true])
         player.onPlaybackEvent?(.string("native"))
         oldLayer(.string("late"))
